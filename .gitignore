@@ -1,5 +1,8 @@
 __pycache__/
 *.pyc
 *.pyo
+*.egg-info/
 .opencommit.bak
 .claude/
+.direnv/
+.envrc
