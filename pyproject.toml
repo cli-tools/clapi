@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.backends._legacy:_Backend"
+
+[project]
+name = "clapi"
+version = "0.1.0"
+description = "OpenAI-compatible API server backed by local CLI tools (claude, codex)"
+readme = "README.md"
+license = "0BSD"
+requires-python = ">=3.10"
+authors = [
+    { name = "Henrik Holst" },
+]
+
+dependencies = [
+    "fastapi>=0.100.0",
+    "uvicorn>=0.20.0",
+]
+
+[project.scripts]
+clapi = "clapi.app:main"
