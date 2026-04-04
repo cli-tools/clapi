@@ -11,7 +11,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
-from .backends import ClaudeBackend, Backend
+from .backends import ClaudeBackend, CLITimeoutError, Backend
 from .models import (
     ChatCompletionChunk,
     ChatCompletionResponse,
@@ -51,6 +51,31 @@ def _check_auth(authorization: str | None):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
+def _extract_system_prompt(messages: list[dict]) -> tuple[str | None, list[dict]]:
+    """Separate system messages from the conversation.
+
+    Returns (system_prompt, remaining_messages).  Multiple system messages
+    are concatenated with blank lines.
+    """
+    system_parts: list[str] = []
+    remaining: list[dict] = []
+    for msg in messages:
+        if msg.get("role") == "system":
+            content = msg.get("content")
+            if isinstance(content, str) and content:
+                system_parts.append(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        text = part.get("text", "")
+                        if text:
+                            system_parts.append(text)
+        else:
+            remaining.append(msg)
+    system_prompt = "\n\n".join(system_parts) if system_parts else None
+    return system_prompt, remaining
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -73,41 +98,51 @@ def chat_completions(
     if _backend is None:
         raise HTTPException(status_code=503, detail="No backend configured")
 
-    backend = _backend
     model = request.model
-    logger.info("chat request: model=%s stream=%s", model, request.stream)
-    logger.debug("chat request payload: %s", request.model_dump_json(exclude_none=True))
     messages = [m.model_dump() for m in request.messages]
-    tools = [t.model_dump() for t in (request.tools or [])]
-    raw_tool_choice = request.tool_choice
-    tool_choice: str | dict | None
-    if raw_tool_choice is None or isinstance(raw_tool_choice, str):
-        tool_choice = raw_tool_choice
-    else:
-        tool_choice = raw_tool_choice.model_dump()
+    system_prompt, messages = _extract_system_prompt(messages)
+
+    if request.tools:
+        logger.warning(
+            "Request includes %d tool definition(s) — tools are not supported "
+            "by the CLI backend and will be ignored",
+            len(request.tools),
+        )
+    if request.tool_choice:
+        logger.warning("tool_choice is not supported and will be ignored")
+
+    logger.info(
+        "chat request: model=%s stream=%s system=%s",
+        model,
+        request.stream,
+        bool(system_prompt),
+    )
+    logger.debug(
+        "chat request payload: %s",
+        request.model_dump_json(exclude_none=True),
+    )
 
     if request.stream:
-        return _stream_response(backend, messages, model, tools=tools, tool_choice=tool_choice)
+        return _stream_response(_backend, messages, model, system_prompt=system_prompt)
     else:
-        return _complete_response(backend, messages, model, tools=tools, tool_choice=tool_choice)
+        return _complete_response(
+            _backend, messages, model, system_prompt=system_prompt
+        )
 
 
 def _complete_response(
     backend: Backend,
     messages: list[dict],
     model: str,
-    tools: list[dict] | None = None,
-    tool_choice: str | dict | None = None,
+    *,
+    system_prompt: str | None = None,
 ):
     try:
-        text, usage_info, tool_calls = backend.complete(
-            messages,
-            model,
-            tools=tools,
-            tool_choice=tool_choice,
+        text, usage_info = backend.complete(
+            messages, model, system_prompt=system_prompt
         )
-    except subprocess.TimeoutExpired:
-        raise HTTPException(status_code=504, detail="CLI subprocess timed out")
+    except CLITimeoutError as e:
+        raise HTTPException(status_code=504, detail=str(e))
     except RuntimeError as e:
         raise HTTPException(status_code=502, detail=str(e))
 
@@ -115,7 +150,7 @@ def _complete_response(
         model=model,
         choices=[
             Choice(
-                message=ChoiceMessage(content=text, tool_calls=tool_calls),
+                message=ChoiceMessage(content=text),
                 finish_reason="stop",
             )
         ],
@@ -127,14 +162,14 @@ def _stream_response(
     backend: Backend,
     messages: list[dict],
     model: str,
-    tools: list[dict] | None = None,
-    tool_choice: str | dict | None = None,
+    *,
+    system_prompt: str | None = None,
 ):
     chunk_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     created = int(time.time())
 
     def generate():
-        # Initial chunk with role only (no content field — matches OpenAI format)
+        # Initial chunk with role only
         first_chunk = ChatCompletionChunk(
             id=chunk_id,
             created=created,
@@ -146,12 +181,32 @@ def _stream_response(
         finish_reason = "stop"
         try:
             for event in backend.stream(
-                messages,
-                model,
-                tools=tools,
-                tool_choice=tool_choice,
+                messages, model, system_prompt=system_prompt
             ):
-                if event.get("type") == "text_delta":
+                etype = event.get("type")
+
+                if etype == "error":
+                    finish_reason = "error"
+                    logger.error("Stream error from backend: %s", event.get("error"))
+                    break
+
+                if etype == "thinking_delta":
+                    text = event.get("text", "")
+                    if not text:
+                        continue
+                    chunk = ChatCompletionChunk(
+                        id=chunk_id,
+                        created=created,
+                        model=model,
+                        choices=[
+                            ChunkChoice(
+                                delta=DeltaMessage(reasoning_content=text)
+                            )
+                        ],
+                    )
+                    yield f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
+
+                elif etype == "text_delta":
                     text = event.get("text", "")
                     if not text:
                         continue
@@ -162,21 +217,10 @@ def _stream_response(
                         choices=[ChunkChoice(delta=DeltaMessage(content=text))],
                     )
                     yield f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
-                    continue
 
-                if event.get("type") == "tool_call_delta":
-                    tool_call = event.get("tool_call")
-                    if not tool_call:
-                        continue
-                    chunk = ChatCompletionChunk(
-                        id=chunk_id,
-                        created=created,
-                        model=model,
-                        choices=[ChunkChoice(delta=DeltaMessage(tool_calls=[tool_call]))],
-                    )
-                    yield f"data: {chunk.model_dump_json(exclude_none=True)}\n\n"
         except Exception as e:
             logger.error("Stream error: %s", e)
+            finish_reason = "error"
 
         # Final chunk with finish_reason
         final_chunk = ChatCompletionChunk(

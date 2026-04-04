@@ -35,6 +35,11 @@ class ToolChoiceObject(BaseModel):
     function: ToolChoiceFunction
 
 
+class ResponseFormat(BaseModel):
+    type: str  # "text", "json_object", "json_schema"
+    json_schema: Optional[dict[str, Any]] = None
+
+
 class ChatCompletionRequest(BaseModel):
     model: str
     messages: list[ChatMessage]
@@ -45,6 +50,7 @@ class ChatCompletionRequest(BaseModel):
     stop: Optional[str | list[str]] = None
     tools: Optional[list[ToolSpec]] = None
     tool_choice: Optional[str | ToolChoiceObject] = None
+    response_format: Optional[ResponseFormat] = None
 
 
 class Usage(BaseModel):
@@ -77,6 +83,7 @@ class ChatCompletionResponse(BaseModel):
 class DeltaMessage(BaseModel):
     role: Optional[str] = None
     content: Optional[str] = None
+    reasoning_content: Optional[str] = None
     tool_calls: Optional[list[dict[str, Any]]] = None
 
 
