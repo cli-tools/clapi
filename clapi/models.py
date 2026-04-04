@@ -2,14 +2,37 @@ from __future__ import annotations
 
 import time
 import uuid
-from typing import Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
 
 class ChatMessage(BaseModel):
     role: str
-    content: str
+    content: Optional[str | list[dict[str, Any]]] = None
+    tool_calls: Optional[list[dict[str, Any]]] = None
+    tool_call_id: Optional[str] = None
+    name: Optional[str] = None
+
+
+class FunctionSpec(BaseModel):
+    name: str
+    description: Optional[str] = None
+    parameters: dict[str, Any] = Field(default_factory=dict)
+
+
+class ToolSpec(BaseModel):
+    type: Literal["function"] = "function"
+    function: FunctionSpec
+
+
+class ToolChoiceFunction(BaseModel):
+    name: str
+
+
+class ToolChoiceObject(BaseModel):
+    type: Literal["function"] = "function"
+    function: ToolChoiceFunction
 
 
 class ChatCompletionRequest(BaseModel):
@@ -20,6 +43,8 @@ class ChatCompletionRequest(BaseModel):
     top_p: Optional[float] = None
     max_tokens: Optional[int] = None
     stop: Optional[str | list[str]] = None
+    tools: Optional[list[ToolSpec]] = None
+    tool_choice: Optional[str | ToolChoiceObject] = None
 
 
 class Usage(BaseModel):
@@ -30,7 +55,8 @@ class Usage(BaseModel):
 
 class ChoiceMessage(BaseModel):
     role: str = "assistant"
-    content: str
+    content: Optional[str] = None
+    tool_calls: Optional[list[dict[str, Any]]] = None
 
 
 class Choice(BaseModel):
@@ -51,6 +77,7 @@ class ChatCompletionResponse(BaseModel):
 class DeltaMessage(BaseModel):
     role: Optional[str] = None
     content: Optional[str] = None
+    tool_calls: Optional[list[dict[str, Any]]] = None
 
 
 class ChunkChoice(BaseModel):

@@ -2,68 +2,32 @@ from __future__ import annotations
 
 import json
 import logging
+import select
 import subprocess
-import sys
+import uuid
 from abc import ABC, abstractmethod
+from typing import Any
 from typing import Generator
 
 logger = logging.getLogger(__name__)
 
-# Maximum argument length before falling back to stdin piping.
-# Linux default is 2MB; we use a conservative 128KB limit.
-_MAX_ARG_LEN = 128 * 1024
-
-
-def _build_prompt(messages: list[dict]) -> tuple[str | None, str]:
-    """Extract system prompt and format remaining messages into a single prompt string.
-
-    Returns (system_prompt_or_none, user_prompt).
-    """
-    system_parts: list[str] = []
-    conversation: list[dict] = []
-
-    for msg in messages:
-        if msg["role"] == "system":
-            system_parts.append(msg["content"])
-        else:
-            conversation.append(msg)
-
-    system_prompt = "\n\n".join(system_parts) if system_parts else None
-
-    # Single user message — pass directly
-    if len(conversation) == 1 and conversation[0]["role"] == "user":
-        return system_prompt, conversation[0]["content"]
-
-    # Multi-turn — format with role prefixes
-    parts: list[str] = []
-    for msg in conversation:
-        prefix = "User" if msg["role"] == "user" else "Assistant"
-        parts.append(f"{prefix}: {msg['content']}")
-
-    return system_prompt, "\n\n".join(parts)
-
-
 class Backend(ABC):
     name: str
 
-    def __init__(self, default_model: str | None = None, timeout: int = 120):
-        self.default_model = default_model
+    def __init__(self, timeout: int = 120):
         self.timeout = timeout
-
-    def _resolve_model(self, requested: str | None) -> str | None:
-        return requested or self.default_model
 
     @abstractmethod
     def complete(
-        self, messages: list[dict], model: str | None = None, **kwargs
-    ) -> tuple[str, dict]:
-        """Run a completion and return (response_text, usage_dict)."""
+        self, messages: list[dict], model: str, **kwargs
+    ) -> tuple[str | None, dict, list[dict[str, Any]] | None]:
+        """Run a completion and return (response_text, usage_dict, tool_calls)."""
 
     @abstractmethod
     def stream(
-        self, messages: list[dict], model: str | None = None, **kwargs
-    ) -> Generator[str, None, None]:
-        """Yield response text chunks."""
+        self, messages: list[dict], model: str, **kwargs
+    ) -> Generator[dict[str, Any], None, None]:
+        """Yield stream events (text/tool deltas)."""
 
     @abstractmethod
     def available_models(self) -> list[str]:
@@ -71,10 +35,12 @@ class Backend(ABC):
 
 
 class ClaudeBackend(Backend):
-    name = "claude"
+    """Claude backend using stream-json protocol for native tool execution and streaming."""
 
+    name = "claude"
     MODELS = [
         "claude-opus-4-6",
+        "claude-opus-4-5",
         "claude-sonnet-4-6",
         "claude-haiku-4-5-20251001",
         "opus",
@@ -82,326 +48,134 @@ class ClaudeBackend(Backend):
         "haiku",
     ]
 
-    def _build_cmd(
-        self,
-        prompt: str,
-        system_prompt: str | None,
-        model: str | None,
-        output_format: str = "json",
-        streaming: bool = False,
-    ) -> tuple[list[str], str | None]:
-        """Build the claude CLI command. Returns (cmd_args, stdin_data_or_none)."""
-        cmd = ["claude", "-p", "--output-format", output_format]
+    def _build_cmd(self, model: str) -> list[str]:
+        return [
+            "claude", "-p",
+            "--input-format", "stream-json",
+            "--output-format", "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--model", model,
+        ]
 
-        if streaming:
-            cmd.extend(["--verbose", "--include-partial-messages"])
+    @staticmethod
+    def _build_input_message(messages: list[dict]) -> str | list[dict[str, Any]]:
+        """Convert OpenAI messages to stream-json input content.
 
-        if model:
-            cmd.extend(["--model", model])
+        Returns a plain string for text-only, or a list of Anthropic content
+        blocks when images are present.
+        """
+        system_parts: list[str] = []
+        text_parts: list[str] = []
+        images: list[dict[str, Any]] = []
 
-        if system_prompt:
-            cmd.extend(["--system-prompt", system_prompt])
+        for msg in messages:
+            role = msg.get("role", "")
+            content = msg.get("content")
 
-        # If prompt is too long for argv, pipe it via stdin instead
-        stdin_data = None
-        if len(prompt) > _MAX_ARG_LEN:
-            stdin_data = prompt
-        else:
-            cmd.append(prompt)
-
-        return cmd, stdin_data
-
-    def complete(
-        self, messages: list[dict], model: str | None = None, **kwargs
-    ) -> tuple[str, dict]:
-        model = self._resolve_model(model)
-        system_prompt, prompt = _build_prompt(messages)
-        cmd, stdin_data = self._build_cmd(prompt, system_prompt, model, output_format="json")
-
-        logger.info("Running: %s", " ".join(cmd[:6]) + " ...")
-        result = subprocess.run(
-            cmd,
-            input=stdin_data,
-            capture_output=True,
-            text=True,
-            timeout=self.timeout,
-        )
-
-        if result.returncode != 0:
-            raise RuntimeError(f"claude CLI failed (exit {result.returncode}): {result.stderr}")
-
-        data = json.loads(result.stdout)
-
-        if data.get("is_error"):
-            raise RuntimeError(f"claude CLI error: {data.get('result', 'unknown error')}")
-
-        text = data.get("result", "")
-        usage_raw = data.get("usage", {})
-        usage = {
-            "prompt_tokens": usage_raw.get("input_tokens", 0)
-            + usage_raw.get("cache_read_input_tokens", 0),
-            "completion_tokens": usage_raw.get("output_tokens", 0),
-            "total_tokens": (
-                usage_raw.get("input_tokens", 0)
-                + usage_raw.get("cache_read_input_tokens", 0)
-                + usage_raw.get("output_tokens", 0)
-            ),
-        }
-        return text, usage
-
-    def stream(
-        self, messages: list[dict], model: str | None = None, **kwargs
-    ) -> Generator[str, None, None]:
-        model = self._resolve_model(model)
-        system_prompt, prompt = _build_prompt(messages)
-        cmd, stdin_data = self._build_cmd(
-            prompt, system_prompt, model, output_format="stream-json", streaming=True
-        )
-
-        logger.info("Streaming: %s", " ".join(cmd[:6]) + " ...")
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE if stdin_data else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-
-        if stdin_data:
-            proc.stdin.write(stdin_data)
-            proc.stdin.close()
-
-        try:
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-
-                # Look for text deltas in stream events
-                if event.get("type") == "stream_event":
-                    inner = event.get("event", {})
-                    if inner.get("type") == "content_block_delta":
-                        delta = inner.get("delta", {})
-                        if delta.get("type") == "text_delta":
-                            text = delta.get("text", "")
-                            if text:
-                                yield text
-        finally:
-            proc.wait()
-            if proc.returncode and proc.returncode != 0:
-                stderr = proc.stderr.read() if proc.stderr else ""
-                logger.error("claude stream exited %d: %s", proc.returncode, stderr)
-
-    def available_models(self) -> list[str]:
-        return list(self.MODELS)
-
-
-class CodexBackend(Backend):
-    name = "codex"
-
-    MODELS = [
-        "o3",
-        "o4-mini",
-        "codex-mini-latest",
-    ]
-
-    def _build_cmd(
-        self,
-        prompt: str,
-        system_prompt: str | None,
-        model: str | None,
-    ) -> tuple[list[str], str | None]:
-        """Build the codex CLI command. Returns (cmd_args, stdin_data_or_none)."""
-        cmd = ["codex", "exec", "--json", "-s", "read-only", "--skip-git-repo-check"]
-
-        if model:
-            cmd.extend(["-m", model])
-
-        # Codex doesn't have a --system-prompt flag; prepend to the prompt
-        full_prompt = prompt
-        if system_prompt:
-            full_prompt = f"[System Instructions]: {system_prompt}\n\n{prompt}"
-
-        stdin_data = None
-        if len(full_prompt) > _MAX_ARG_LEN:
-            stdin_data = full_prompt
-            cmd.append("-")  # read from stdin
-        else:
-            cmd.append(full_prompt)
-
-        return cmd, stdin_data
-
-    def complete(
-        self, messages: list[dict], model: str | None = None, **kwargs
-    ) -> tuple[str, dict]:
-        model = self._resolve_model(model)
-        system_prompt, prompt = _build_prompt(messages)
-        cmd, stdin_data = self._build_cmd(prompt, system_prompt, model)
-
-        logger.info("Running: %s", " ".join(cmd[:6]) + " ...")
-
-        # codex reads from stdin if piped and no prompt arg, so we must handle carefully
-        result = subprocess.run(
-            cmd,
-            input=stdin_data,
-            capture_output=True,
-            text=True,
-            timeout=self.timeout,
-        )
-
-        if result.returncode != 0:
-            raise RuntimeError(f"codex CLI failed (exit {result.returncode}): {result.stderr}")
-
-        # Parse JSONL output for item.completed events
-        text = ""
-        usage = {}
-        for line in result.stdout.strip().splitlines():
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
+            if role == "system":
+                if isinstance(content, str) and content:
+                    system_parts.append(content)
                 continue
 
-            if event.get("type") == "item.completed":
-                item = event.get("item", {})
-                text = item.get("text", text)
+            if role == "user":
+                if isinstance(content, str):
+                    text_parts.append(content)
+                elif isinstance(content, list):
+                    for part in content:
+                        if not isinstance(part, dict):
+                            continue
+                        if part.get("type") == "text":
+                            text_parts.append(part.get("text", ""))
+                        elif part.get("type") == "image_url":
+                            url_obj = part.get("image_url", {})
+                            url = url_obj.get("url", "") if isinstance(url_obj, dict) else str(url_obj)
+                            if url.startswith("data:"):
+                                # data:image/png;base64,AAAA... → Anthropic base64 block
+                                header, _, b64data = url.partition(",")
+                                media_type = header.split(";")[0].split(":")[1] if ":" in header else "image/png"
+                                images.append({
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": media_type,
+                                        "data": b64data,
+                                    },
+                                })
+                            elif url:
+                                images.append({
+                                    "type": "image",
+                                    "source": {"type": "url", "url": url},
+                                })
+                continue
 
-            if event.get("type") == "turn.completed":
-                usage_raw = event.get("usage", {})
-                usage = {
-                    "prompt_tokens": usage_raw.get("input_tokens", 0)
-                    + usage_raw.get("cached_input_tokens", 0),
-                    "completion_tokens": usage_raw.get("output_tokens", 0),
-                    "total_tokens": (
-                        usage_raw.get("input_tokens", 0)
-                        + usage_raw.get("cached_input_tokens", 0)
-                        + usage_raw.get("output_tokens", 0)
-                    ),
-                }
+            if role == "assistant":
+                if isinstance(content, str) and content:
+                    text_parts.append(f"Assistant: {content}")
+                tool_calls = msg.get("tool_calls")
+                if isinstance(tool_calls, list):
+                    for tc in tool_calls:
+                        fn = tc.get("function", {})
+                        text_parts.append(
+                            f"Assistant called {fn.get('name', '')}: {fn.get('arguments', '')}"
+                        )
+                continue
 
-        if not text:
-            raise RuntimeError(f"codex returned no response. stderr: {result.stderr}")
+            if role == "tool":
+                tool_id = msg.get("tool_call_id", "")
+                text_parts.append(f"Tool result [{tool_id}]: {content if isinstance(content, str) else ''}")
 
-        return text, usage
+        prompt = "\n\n".join(text_parts)
+        if system_parts:
+            prompt = "\n\n".join(system_parts) + "\n\n" + prompt
 
-    def stream(
-        self, messages: list[dict], model: str | None = None, **kwargs
-    ) -> Generator[str, None, None]:
-        # Codex doesn't support incremental streaming; collect and yield at once
-        text, _ = self.complete(messages, model, **kwargs)
-        yield text
+        if not images:
+            return prompt
 
-    def available_models(self) -> list[str]:
-        return list(self.MODELS)
+        # Build Anthropic content array with text + images
+        content_blocks: list[dict[str, Any]] = []
+        if prompt:
+            content_blocks.append({"type": "text", "text": prompt})
+        content_blocks.extend(images)
+        return content_blocks
 
+    def _run_stream_json(
+        self, messages: list[dict], model: str
+    ) -> Generator[dict[str, Any], None, None]:
+        """Spawn a claude process, send message, yield NDJSON events until result."""
+        content = self._build_input_message(messages)
+        input_msg = json.dumps({
+            "type": "user",
+            "message": {"role": "user", "content": content},
+        })
 
-class GeminiBackend(Backend):
-    name = "gemini"
+        cmd = self._build_cmd(model)
+        logger.info("stream-json: %s", " ".join(cmd[:6]) + " ...")
 
-    MODELS = [
-        "gemini-2.5-pro",
-        "gemini-2.5-flash",
-        "gemini-3-flash-preview",
-    ]
-
-    def _build_cmd(
-        self,
-        prompt: str,
-        system_prompt: str | None,
-        model: str | None,
-        output_format: str = "json",
-    ) -> tuple[list[str], str | None]:
-        """Build the gemini CLI command. Returns (cmd_args, stdin_data_or_none)."""
-        # Gemini CLI: -p requires the prompt as its value
-        # For long prompts, pipe via stdin and use -p "" (stdin is appended to -p)
-        full_prompt = prompt
-        if system_prompt:
-            full_prompt = f"[System Instructions]: {system_prompt}\n\n{prompt}"
-
-        cmd = ["gemini", "-o", output_format]
-
-        if model:
-            cmd.extend(["-m", model])
-
-        stdin_data = None
-        if len(full_prompt) > _MAX_ARG_LEN:
-            stdin_data = full_prompt
-            cmd.extend(["-p", ""])
-        else:
-            cmd.extend(["-p", full_prompt])
-
-        return cmd, stdin_data
-
-    def complete(
-        self, messages: list[dict], model: str | None = None, **kwargs
-    ) -> tuple[str, dict]:
-        model = self._resolve_model(model)
-        system_prompt, prompt = _build_prompt(messages)
-        cmd, stdin_data = self._build_cmd(prompt, system_prompt, model, output_format="json")
-
-        logger.info("Running: %s", " ".join(cmd[:6]) + " ...")
-        result = subprocess.run(
-            cmd,
-            input=stdin_data,
-            capture_output=True,
-            text=True,
-            timeout=self.timeout,
-        )
-
-        if result.returncode != 0:
-            raise RuntimeError(f"gemini CLI failed (exit {result.returncode}): {result.stderr}")
-
-        data = json.loads(result.stdout)
-
-        text = data.get("response", "")
-        if not text:
-            raise RuntimeError(f"gemini returned no response: {result.stdout[:200]}")
-
-        # Extract token usage from stats
-        stats = data.get("stats", {})
-        models = stats.get("models", {})
-        total_input = 0
-        total_output = 0
-        for model_stats in models.values():
-            tokens = model_stats.get("tokens", {})
-            total_input += tokens.get("input", 0)
-            total_output += tokens.get("candidates", 0)
-
-        usage = {
-            "prompt_tokens": total_input,
-            "completion_tokens": total_output,
-            "total_tokens": total_input + total_output,
-        }
-        return text, usage
-
-    def stream(
-        self, messages: list[dict], model: str | None = None, **kwargs
-    ) -> Generator[str, None, None]:
-        model = self._resolve_model(model)
-        system_prompt, prompt = _build_prompt(messages)
-        cmd, stdin_data = self._build_cmd(
-            prompt, system_prompt, model, output_format="stream-json"
-        )
-
-        logger.info("Streaming: %s", " ".join(cmd[:6]) + " ...")
         proc = subprocess.Popen(
             cmd,
-            stdin=subprocess.PIPE if stdin_data else subprocess.DEVNULL,
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
         )
 
-        if stdin_data:
-            proc.stdin.write(stdin_data)
+        try:
+            if proc.stdin is None or proc.stdout is None:
+                raise RuntimeError("Process stdin/stdout not available")
+
+            proc.stdin.write(input_msg.encode() + b"\n")
             proc.stdin.close()
 
-        try:
-            for line in proc.stdout:
-                line = line.strip()
+            while True:
+                ready, _, _ = select.select([proc.stdout], [], [], self.timeout)
+                if not ready:
+                    logger.error("stream-json: readline timeout (%ds) for %s", self.timeout, model)
+                    proc.kill()
+                    raise RuntimeError(f"Claude process timed out after {self.timeout}s")
+                raw = proc.stdout.readline()
+                if not raw:
+                    break
+                line = raw.decode().strip()
                 if not line:
                     continue
                 try:
@@ -409,16 +183,138 @@ class GeminiBackend(Backend):
                 except json.JSONDecodeError:
                     continue
 
-                # Gemini stream-json emits message events with role and content
-                if event.get("type") == "message" and event.get("role") == "assistant":
-                    text = event.get("content", "")
-                    if text:
-                        yield text
+                # Skip init/rate_limit events
+                etype = event.get("type")
+                if etype in ("system", "rate_limit_event"):
+                    if etype == "system":
+                        logger.info("stream-json: %s ready, tools=%d", model, len(event.get("tools", [])))
+                    continue
+
+                yield event
+
+                if etype == "result":
+                    return
+
         finally:
+            if proc.poll() is None:
+                proc.kill()
             proc.wait()
-            if proc.returncode and proc.returncode != 0:
-                stderr = proc.stderr.read() if proc.stderr else ""
-                logger.error("gemini stream exited %d: %s", proc.returncode, stderr)
+
+    def stream(
+        self, messages: list[dict], model: str, **kwargs
+    ) -> Generator[dict[str, Any], None, None]:
+        """Stream events from claude CLI, translating stream_event deltas to our format."""
+        tool_call_count = 0  # OpenAI tool_calls index (only increments for tool_use blocks)
+        in_tool_use = False  # track if current content block is tool_use
+
+        for event in self._run_stream_json(messages, model):
+            etype = event.get("type")
+
+            if etype == "stream_event":
+                inner = event.get("event", {})
+                inner_type = inner.get("type")
+
+                if inner_type == "content_block_delta":
+                    delta = inner.get("delta", {})
+                    delta_type = delta.get("type")
+
+                    if delta_type == "text_delta":
+                        text = delta.get("text", "")
+                        if text:
+                            yield {"type": "text_delta", "text": text}
+
+                    elif delta_type == "input_json_delta" and in_tool_use:
+                        partial = delta.get("partial_json", "")
+                        if partial:
+                            yield {
+                                "type": "tool_call_delta",
+                                "tool_call": {
+                                    "index": tool_call_count,
+                                    "function": {"arguments": partial},
+                                },
+                            }
+
+                elif inner_type == "content_block_start":
+                    block = inner.get("content_block", {})
+                    if block.get("type") == "tool_use":
+                        in_tool_use = True
+                        name = block.get("name", "")
+                        tool_id = block.get("id", f"call_{uuid.uuid4().hex[:12]}")
+                        logger.debug("stream-json tool_use start: %s id=%s", name, tool_id)
+                        yield {
+                            "type": "tool_call_delta",
+                            "tool_call": {
+                                "index": tool_call_count,
+                                "id": tool_id,
+                                "type": "function",
+                                "function": {"name": name, "arguments": ""},
+                            },
+                        }
+                    else:
+                        in_tool_use = False
+
+                elif inner_type == "content_block_stop":
+                    if in_tool_use:
+                        tool_call_count += 1
+                        in_tool_use = False
+
+            elif etype == "result":
+                # Extract usage from final result
+                usage_raw = event.get("usage", {})
+                yield {
+                    "type": "result",
+                    "usage": {
+                        "prompt_tokens": usage_raw.get("input_tokens", 0)
+                        + usage_raw.get("cache_read_input_tokens", 0),
+                        "completion_tokens": usage_raw.get("output_tokens", 0),
+                        "total_tokens": (
+                            usage_raw.get("input_tokens", 0)
+                            + usage_raw.get("cache_read_input_tokens", 0)
+                            + usage_raw.get("output_tokens", 0)
+                        ),
+                    },
+                }
+
+    def complete(
+        self, messages: list[dict], model: str, **kwargs
+    ) -> tuple[str | None, dict, list[dict[str, Any]] | None]:
+        """Collect stream into a complete response."""
+        text_parts: list[str] = []
+        usage: dict = {}
+        tool_calls: list[dict[str, Any]] = []
+        current_tool: dict[str, Any] | None = None
+
+        for event in self.stream(messages, model, **kwargs):
+            etype = event.get("type")
+
+            if etype == "text_delta":
+                text_parts.append(event.get("text", ""))
+
+            elif etype == "tool_call_delta":
+                tc = event.get("tool_call", {})
+                if "id" in tc:
+                    # New tool call start
+                    if current_tool is not None:
+                        tool_calls.append(current_tool)
+                    current_tool = {
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {
+                            "name": tc.get("function", {}).get("name", ""),
+                            "arguments": "",
+                        },
+                    }
+                elif current_tool is not None:
+                    current_tool["function"]["arguments"] += tc.get("function", {}).get("arguments", "")
+
+            elif etype == "result":
+                usage = event.get("usage", {})
+
+        if current_tool is not None:
+            tool_calls.append(current_tool)
+
+        text = "".join(text_parts) or None
+        return text, usage, tool_calls if tool_calls else None
 
     def available_models(self) -> list[str]:
         return list(self.MODELS)
@@ -426,6 +322,4 @@ class GeminiBackend(Backend):
 
 BACKENDS: dict[str, type[Backend]] = {
     "claude": ClaudeBackend,
-    "codex": CodexBackend,
-    "gemini": GeminiBackend,
 }

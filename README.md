@@ -47,12 +47,27 @@ Then run `oco` as usual in any git repo with staged changes.
 | `--api-key` | *(none)* | Require this API key from clients |
 | `--timeout` | `120` | CLI subprocess timeout (seconds) |
 | `--log-level` | `info` | Logging level |
+| `--backends` | `claude,codex,gemini` | Enabled backends |
+| `--enforce-backend` | _(unset)_ | Force all requests to one backend |
+
+### Routing safety
+
+- Use `--backends claude` to disable accidental routing to other providers.
+- Use `--enforce-backend claude` to hard-lock routing so non-Claude requests are rejected.
 
 ## API endpoints
 
 - `POST /v1/chat/completions` — OpenAI-compatible chat completions (streaming and non-streaming)
 - `GET /v1/models` — List available models
 - `GET /health` — Health check
+
+## Tool calling behavior
+
+- `tools` and `tool_choice` request fields are supported on `POST /v1/chat/completions`.
+- `clapi` returns OpenAI-style `message.tool_calls` (and `finish_reason: "tool_calls"`) so your outer client can execute tools itself.
+- In `stream: true` mode, `clapi` emits incremental `delta.tool_calls` chunks (name then argument deltas) and finishes with `finish_reason: "tool_calls"`.
+- Follow-up turns support OpenAI tool loop messages (`assistant` messages with `tool_calls`, then `tool` messages with `tool_call_id`).
+- For Claude backend, built-in Claude CLI tools are disabled (`--tools ""`) to avoid hidden tool execution inside the spawned Claude process.
 
 ## Per-request backend override
 
