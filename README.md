@@ -1,29 +1,77 @@
 # clapi
 
-OpenAI-compatible API server that forwards requests to locally installed CLI tools (`claude`, `codex`). This lets tools like [OpenCommit](https://github.com/di-sukharev/opencommit) use your existing CLI subscription instead of requiring a separate API key.
+OpenAI-compatible API server that forwards requests to the Claude Code CLI. This lets tools like [opencode](https://opencode.ai), [OpenCommit](https://github.com/di-sukharev/opencommit), and other OpenAI-compatible clients use your existing Claude subscription instead of requiring a separate API key.
 
 ## Quick start
 
 ```bash
 pip install .
-
-# Start with Claude backend
-clapi --backend claude --model haiku
-
-# Start with Codex backend
-clapi --backend codex --model o3
-
-# Start with Gemini backend
-clapi --backend gemini --model gemini-2.5-flash
+clapi
 ```
 
 Or run directly without installing:
 
 ```bash
-python -m clapi.app --backend claude --model haiku
+python -m clapi.app
 ```
 
 The server listens on `http://127.0.0.1:8080` by default.
+
+## CLI options
+
+| Option | Default | Description |
+|---|---|---|
+| `--host` | `127.0.0.1` | Bind address |
+| `--port` | `8080` | Listen port |
+| `--api-key` | *(none)* | Require this API key from clients |
+| `--timeout` | `120` | CLI subprocess timeout (seconds) |
+| `--log-level` | `info` | Logging level |
+
+## API endpoints
+
+- `POST /v1/chat/completions` — OpenAI-compatible chat completions (streaming and non-streaming)
+- `GET /v1/models` — List available models (`opus`, `sonnet`, `haiku`)
+- `GET /health` — Health check
+
+## How it works
+
+Each request spawns a `claude -p` subprocess using the stream-json protocol. The CLI executes tools natively (Bash, Read, Write, Edit, Glob, Grep) and clapi streams the response back as OpenAI-compatible SSE.
+
+- **System prompts** are passed via `--system-prompt` CLI flag
+- **Conversation history** is formatted as a structured transcript
+- **Tool activity** (what Claude runs and the results) is surfaced as formatted markdown in the text response
+- **Images** are passed through as Anthropic content blocks
+- **Thinking/reasoning** is streamed via `reasoning_content` in delta chunks
+
+Client-supplied `tools` and `tool_choice` fields are accepted but ignored — the CLI uses its own built-in tools. Tool calls and results are visible in the response text.
+
+## Usage with opencode
+
+Add to your opencode config (`~/.opencode/opencode.json`):
+
+```json
+{
+  "provider": {
+    "clapi": {
+      "name": "CLAPI Local",
+      "npm": "@ai-sdk/openai-compatible",
+      "api": "http://localhost:8080/v1",
+      "env": [],
+      "models": {
+        "sonnet": {
+          "name": "Claude Sonnet CLAPI Local",
+          "attachment": true,
+          "reasoning": true,
+          "tool_call": false,
+          "temperature": false,
+          "cost": { "input": 0, "output": 0 },
+          "limit": { "context": 200000, "output": 16384 }
+        }
+      }
+    }
+  }
+}
+```
 
 ## Usage with OpenCommit
 
@@ -34,78 +82,25 @@ oco config set OCO_API_KEY=dummy
 oco config set OCO_MODEL=haiku
 ```
 
-Then run `oco` as usual in any git repo with staged changes.
-
-## CLI options
-
-| Option | Default | Description |
-|---|---|---|
-| `--backend` | `claude` | CLI backend: `claude`, `codex`, or `gemini` |
-| `--model` | *(none)* | Default model passed to the CLI |
-| `--host` | `127.0.0.1` | Bind address |
-| `--port` | `8080` | Listen port |
-| `--api-key` | *(none)* | Require this API key from clients |
-| `--timeout` | `120` | CLI subprocess timeout (seconds) |
-| `--log-level` | `info` | Logging level |
-| `--backends` | `claude,codex,gemini` | Enabled backends |
-| `--enforce-backend` | _(unset)_ | Force all requests to one backend |
-
-### Routing safety
-
-- Use `--backends claude` to disable accidental routing to other providers.
-- Use `--enforce-backend claude` to hard-lock routing so non-Claude requests are rejected.
-
-## API endpoints
-
-- `POST /v1/chat/completions` — OpenAI-compatible chat completions (streaming and non-streaming)
-- `GET /v1/models` — List available models
-- `GET /health` — Health check
-
-## Tool calling behavior
-
-- `tools` and `tool_choice` request fields are supported on `POST /v1/chat/completions`.
-- `clapi` returns OpenAI-style `message.tool_calls` (and `finish_reason: "tool_calls"`) so your outer client can execute tools itself.
-- In `stream: true` mode, `clapi` emits incremental `delta.tool_calls` chunks (name then argument deltas) and finishes with `finish_reason: "tool_calls"`.
-- Follow-up turns support OpenAI tool loop messages (`assistant` messages with `tool_calls`, then `tool` messages with `tool_call_id`).
-- For Claude backend, built-in Claude CLI tools are disabled (`--tools ""`) to avoid hidden tool execution inside the spawned Claude process.
-
-## Per-request backend override
-
-Use `backend:model` syntax in the model field to override the backend for a single request:
-
-```bash
-curl http://localhost:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model":"codex:o3","messages":[{"role":"user","content":"Hello"}]}'
-```
-
 ## Example
 
 ```bash
 # Non-streaming
 curl -s http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"haiku","messages":[{"role":"user","content":"Say hello in 3 words"}]}'
+  -d '{"model":"sonnet","messages":[{"role":"user","content":"What is the kernel version?"}]}'
 
 # Streaming
 curl -sN http://localhost:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"haiku","messages":[{"role":"user","content":"Say hello"}],"stream":true}'
+  -d '{"model":"sonnet","messages":[{"role":"user","content":"List files in /tmp"}],"stream":true}'
 ```
 
-## Supported backends
+## Requirements
 
-### Claude (`claude` CLI)
-
-Requires [Claude Code](https://docs.anthropic.com/en/docs/claude-code) installed and authenticated. Models: `opus`, `sonnet`, `haiku` (or full names like `claude-sonnet-4-6`).
-
-### Codex (`codex` CLI)
-
-Requires [OpenAI Codex CLI](https://github.com/openai/codex) installed and authenticated. Models: `o3`, `o4-mini`, `codex-mini-latest`.
-
-### Gemini (`gemini` CLI)
-
-Requires [Gemini CLI](https://github.com/google-gemini/gemini-cli) installed and authenticated. Models: `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-3-flash-preview`.
+- [Claude Code CLI](https://docs.anthropic.com/en/docs/claude-code) installed and authenticated (subscription)
+- Python 3.10+
+- `fastapi`, `uvicorn`
 
 ## License
 

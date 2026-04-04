@@ -102,14 +102,9 @@ def chat_completions(
     messages = [m.model_dump() for m in request.messages]
     system_prompt, messages = _extract_system_prompt(messages)
 
+    # Client tool definitions are ignored — the CLI uses its own built-in tools
     if request.tools:
-        logger.warning(
-            "Request includes %d tool definition(s) — tools are not supported "
-            "by the CLI backend and will be ignored",
-            len(request.tools),
-        )
-    if request.tool_choice:
-        logger.warning("tool_choice is not supported and will be ignored")
+        logger.debug("Client sent %d tool definitions (ignored, CLI uses native tools)", len(request.tools))
 
     logger.info(
         "chat request: model=%s stream=%s system=%s",
@@ -125,9 +120,7 @@ def chat_completions(
     if request.stream:
         return _stream_response(_backend, messages, model, system_prompt=system_prompt)
     else:
-        return _complete_response(
-            _backend, messages, model, system_prompt=system_prompt
-        )
+        return _complete_response(_backend, messages, model, system_prompt=system_prompt)
 
 
 def _complete_response(
@@ -138,7 +131,7 @@ def _complete_response(
     system_prompt: str | None = None,
 ):
     try:
-        text, usage_info = backend.complete(
+        text, usage_info, _ = backend.complete(
             messages, model, system_prompt=system_prompt
         )
     except CLITimeoutError as e:
